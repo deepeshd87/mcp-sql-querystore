@@ -18,6 +18,20 @@ METRIC_COLUMNS: dict[str, str] = {
     "logical_reads": "avg_logical_io_reads",
 }
 
+# Observer-effect guard. This tool's OWN diagnostic queries read the
+# sys.query_store_* / sys.dm_db_missing_index_* views, so they get captured in
+# Query Store and -- on a quiet database -- can become the most "expensive"
+# statements, which the detectors then flag as the problem. Any query whose
+# text reads these monitoring views is itself a monitoring query, never
+# application workload, so we exclude it from every candidate list. Fixed,
+# literal predicate (no user input); applied as `AND <SQL_FILTER>` wherever a
+# detector returns query candidates.
+MONITORING_QUERY_EXCLUSION = (
+    "qt.query_sql_text NOT LIKE '%sys.query_store_%' "
+    "AND qt.query_sql_text NOT LIKE '%sys.dm_db_missing_index%' "
+    "AND qt.query_sql_text NOT LIKE '%/* mcp-sql-querystore %'"
+)
+
 
 def regressed_queries_sql(metric_column: str) -> str:
     """Baseline-vs-recent regression detection.
@@ -102,6 +116,8 @@ WHERE b.base_metric > 0
   AND r.recent_execs >= ?
   -- regression threshold: recent is at least X% worse than baseline
   AND (r.recent_metric - b.base_metric) / b.base_metric >= ?
+  -- exclude this tool's own monitoring queries (observer effect)
+  AND """ + MONITORING_QUERY_EXCLUSION + """
 ORDER BY (r.recent_metric - b.base_metric) / b.base_metric DESC;
 """
 
@@ -180,6 +196,10 @@ SELECT TOP (CAST(? AS INT))
 FROM agg a
 JOIN sys.query_store_query q ON q.query_id = a.query_id
 JOIN sys.query_store_query_text qt ON q.query_text_id = qt.query_text_id
+WHERE """ + MONITORING_QUERY_EXCLUSION + """
+  -- require a real workload footprint; monitoring/ad-hoc queries that ran only
+  -- a handful of times are not parameter-sniffing candidates.
+  AND a.total_execs >= 10
 ORDER BY duration_ratio DESC;
 """
 
@@ -202,6 +222,7 @@ FROM sys.query_store_plan p
 JOIN sys.query_store_query q ON p.query_id = q.query_id
 JOIN sys.query_store_query_text qt ON q.query_text_id = qt.query_text_id
 WHERE p.query_plan LIKE '%<MissingIndexes>%'
+  AND """ + MONITORING_QUERY_EXCLUSION + """
 ORDER BY p.last_execution_time DESC;
 """
 
