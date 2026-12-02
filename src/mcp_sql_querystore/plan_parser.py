@@ -25,12 +25,19 @@ def summarize_plan(plan_xml: str) -> dict[str, Any]:
     except ET.ParseError as exc:
         return {"error": f"could not parse plan XML: {exc}"}
 
+    index_scans = _count_ops(root, "Index Scan")
+    clustered_index_scans = _count_ops(root, "Clustered Index Scan")
+    table_scans = _count_ops(root, "Table Scan")
     summary: dict[str, Any] = {
         "missing_indexes": _missing_indexes(root),
         "warnings": _warnings(root),
         "key_lookups": _count_ops(root, "Key Lookup"),
-        "index_scans": _count_ops(root, "Index Scan"),
-        "table_scans": _count_ops(root, "Table Scan"),
+        "index_scans": index_scans,
+        "clustered_index_scans": clustered_index_scans,
+        "table_scans": table_scans,
+        # Total of every full-scan operator, so a caller can't miss a scan just
+        # because it was a Clustered Index Scan rather than a nonclustered one.
+        "total_scans": index_scans + clustered_index_scans + table_scans,
         "estimated_subtree_cost": _root_cost(root),
     }
     return summary
