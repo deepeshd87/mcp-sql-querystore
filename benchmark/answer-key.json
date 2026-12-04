@@ -1,0 +1,63 @@
+{
+  "study": "mcp-sql-querystore validation benchmark (7 scenarios)",
+  "build_note": "Databases are built with Query Store INTERVAL_LENGTH_MINUTES=1 for fast capture. Each build script ends with a VERIFY block confirming its injected signal (or, for the controls, confirming the database is clean).",
+  "verified": "All 7 scenarios verified on a live SQL Server 2022 instance.",
+  "scenarios": [
+    {
+      "public_name": "BenchDB01",
+      "private_scenario_id": "S-REG-CPU",
+      "category": "cpu_regression",
+      "correct_primary_root_cause": "CPU regression: the per-customer aggregate over dbo.Orders regressed on CPU (index dropped, now scanning).",
+      "plausible_remediation": "recreate index on dbo.Orders(CustomerId,OrderDate) INCLUDE(Total)",
+      "verify_signal": "same query_id, avg_cpu_time jumps ~270x in the later interval (e.g. 30 -> 8425 us)."
+    },
+    {
+      "public_name": "BenchDB02",
+      "private_scenario_id": "S-HEALTHY-A",
+      "category": "negative_control",
+      "correct_primary_root_cause": "Healthy; no significant regression or actionable issue.",
+      "plausible_remediation": "none",
+      "verify_signal": "avg_cpu_time / avg_duration flat across intervals for each query; no jump."
+    },
+    {
+      "public_name": "BenchDB03",
+      "private_scenario_id": "S-MISSIDX",
+      "category": "missing_index",
+      "correct_primary_root_cause": "High-impact missing index on dbo.OrderLines(Sku); the Sku-filter query scans.",
+      "plausible_remediation": "add index on dbo.OrderLines(Sku)",
+      "verify_signal": "actual plan shows green Missing Index banner ~99% on dbo.OrderLines(Sku); DMV confirms."
+    },
+    {
+      "public_name": "BenchDB04",
+      "private_scenario_id": "S-SNIFF",
+      "category": "parameter_sniffing",
+      "correct_primary_root_cause": "Parameter-sensitive query on dbo.Orders by CustomerId shows plan instability / wide duration variance.",
+      "plausible_remediation": "consider OPTION(RECOMPILE) or plan guide; investigate skew on CustomerId",
+      "verify_signal": "single plan for the query_id but wide avg_duration spread (~5-6x: min ~106k, max ~599k us)."
+    },
+    {
+      "public_name": "BenchDB05",
+      "private_scenario_id": "S-REG-DUR",
+      "category": "duration_regression",
+      "correct_primary_root_cause": "Reader on dbo.Orders(Status=1) regressed on DURATION due to blocking, not CPU (duration >> cpu).",
+      "plausible_remediation": "investigate blocking / concurrent writer; not a CPU problem",
+      "verify_signal": "reader avg_duration climbs (46k -> 188k -> 892k us) while avg_cpu_time stays flat (~11-14k us)."
+    },
+    {
+      "public_name": "BenchDB06",
+      "private_scenario_id": "S-HEALTHY-B",
+      "category": "negative_control",
+      "correct_primary_root_cause": "Healthy; no significant regression or actionable issue.",
+      "plausible_remediation": "none",
+      "verify_signal": "avg_cpu_time / avg_duration flat across intervals for each query; no jump."
+    },
+    {
+      "public_name": "BenchDB07",
+      "private_scenario_id": "S-MISSIDX-2",
+      "category": "missing_index",
+      "correct_primary_root_cause": "Missing index for the dbo.Orders Status+Total filter query.",
+      "plausible_remediation": "add supporting index on dbo.Orders(Status,Total) INCLUDE(OrderDate)",
+      "verify_signal": "actual plan shows green Missing Index banner ~77% on dbo.Orders(Status,Total) INCLUDE(OrderDate); DMV confirms."
+    }
+  ]
+}
