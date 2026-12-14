@@ -43,6 +43,61 @@ def summarize_plan(plan_xml: str) -> dict[str, Any]:
     return summary
 
 
+def _bracket(identifier: str | None) -> str:
+    """Wrap a SQL Server identifier in [ ] for safe scripting, if not already.
+
+    The optimizer's missing-index XML already supplies bracketed names (e.g.
+    "[dbo]", "[Orders]", "[CustomerId]"). We normalise: strip any existing brackets
+    and re-wrap, doubling any embedded "]" per T-SQL quoting rules. The result is a
+    STRING for a human/agent to review — it is never executed by this tool.
+    """
+    if not identifier:
+        return ""
+    name = identifier.strip()
+    if name.startswith("[") and name.endswith("]"):
+        name = name[1:-1]
+    return "[" + name.replace("]", "]]") + "]"
+
+
+def _index_name(table: str, eq: list[str], ineq: list[str]) -> str:
+    """Build a readable suggested index name from the key columns."""
+    bare_tbl = (table or "tbl").strip().strip("[]")
+    keycols = [c.strip().strip("[]") for c in (eq + ineq)]
+    suffix = "_".join(keycols) if keycols else "cols"
+    # keep it to a reasonable length
+    name = f"IX_{bare_tbl}_{suffix}"
+    return name[:128]
+
+
+def build_create_index_ddl(mi: dict[str, Any]) -> str | None:
+    """Compose a CREATE NONCLUSTERED INDEX script from a parsed missing-index dict.
+
+    Returns a SUGGESTION STRING only — this tool never executes DDL. The caller is
+    expected to present it to a human/agent to review and run themselves. Equality
+    columns lead the key, then inequality columns, then INCLUDE columns. Returns
+    None if there is no table or no key column to build on.
+    """
+    table = mi.get("table")
+    cols = mi.get("columns", {}) or {}
+    eq = [c for c in cols.get("equality", []) if c]
+    ineq = [c for c in cols.get("inequality", []) if c]
+    inc = [c for c in cols.get("included", []) if c]
+    key_cols = eq + ineq
+    if not table or not key_cols:
+        return None
+
+    schema = mi.get("schema") or "[dbo]"
+    full_table = f"{_bracket(schema)}.{_bracket(table)}"
+    idx = _bracket(_index_name(table, eq, ineq))
+    key_list = ", ".join(_bracket(c) for c in key_cols)
+    ddl = f"CREATE NONCLUSTERED INDEX {idx}\n    ON {full_table} ({key_list})"
+    if inc:
+        include_list = ", ".join(_bracket(c) for c in inc)
+        ddl += f"\n    INCLUDE ({include_list})"
+    ddl += ";"
+    return ddl
+
+
 def _missing_indexes(root: ET.Element) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for mig in root.iter("{%s}MissingIndexGroup" % _NS["s"]):

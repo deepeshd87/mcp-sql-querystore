@@ -204,6 +204,71 @@ ORDER BY duration_ratio DESC;
 """
 
 
+# analyze_parameter_sniffing (single-plan path): the multi-plan detector above
+# misses a common parameter-sensitivity signature — a query with ONE cached plan
+# whose per-execution duration varies wildly (a plan compiled for one parameter
+# value and then reused for very different ones). Query Store records a per-interval
+# stdev_duration, so we flag a single-plan query whose worst-interval coefficient of
+# variation (stdev / mean) is high. This is the pattern multi-plan detection cannot
+# see, because there is only one plan and COUNT(DISTINCT plan_id) = 1.
+#
+# Bound parameter order (text order):
+#   1: min_executions  (total executions floor — avoid ad-hoc noise)
+#   2: cv_threshold     (minimum coefficient of variation to flag)
+#   3: top_n            (SELECT TOP)
+SINGLE_PLAN_VARIANCE_SQL = """
+SET NOCOUNT ON;
+
+WITH plan_stats AS (
+    SELECT
+        q.query_id,
+        rs.plan_id,
+        SUM(rs.count_executions) AS execs,
+        -- execution-weighted mean duration for this plan
+        SUM(rs.avg_duration * rs.count_executions)
+            / NULLIF(SUM(rs.count_executions), 0) AS mean_duration,
+        -- worst per-interval stdev observed for this plan
+        MAX(rs.stdev_duration) AS max_stdev_duration
+    FROM sys.query_store_runtime_stats rs
+    JOIN sys.query_store_plan p ON rs.plan_id = p.plan_id
+    JOIN sys.query_store_query q ON p.query_id = q.query_id
+    GROUP BY q.query_id, rs.plan_id
+),
+agg AS (
+    SELECT
+        query_id,
+        COUNT(DISTINCT plan_id) AS plan_count,
+        SUM(execs)              AS total_execs,
+        MAX(mean_duration)      AS plan_mean_duration,
+        MAX(max_stdev_duration) AS worst_stdev_duration
+    FROM plan_stats
+    GROUP BY query_id
+    -- single-plan only; the multi-plan detector already covers the rest
+    HAVING COUNT(DISTINCT plan_id) = 1
+)
+SELECT TOP (CAST(? AS INT))
+    a.query_id,
+    a.plan_count,
+    a.total_execs,
+    a.plan_mean_duration,
+    a.worst_stdev_duration,
+    -- coefficient of variation: stdev relative to mean. High CV on a single plan
+    -- is the single-plan parameter-sensitivity signature.
+    CASE WHEN a.plan_mean_duration > 0
+         THEN a.worst_stdev_duration / a.plan_mean_duration
+         ELSE NULL END AS coefficient_of_variation,
+    CAST(qt.query_sql_text AS NVARCHAR(1000)) AS query_text_sample
+FROM agg a
+JOIN sys.query_store_query q ON q.query_id = a.query_id
+JOIN sys.query_store_query_text qt ON q.query_text_id = qt.query_text_id
+WHERE """ + MONITORING_QUERY_EXCLUSION + """
+  AND a.total_execs >= ?
+  AND a.plan_mean_duration > 0
+  AND (a.worst_stdev_duration / a.plan_mean_duration) >= ?
+ORDER BY (a.worst_stdev_duration / a.plan_mean_duration) DESC;
+"""
+
+
 # get_missing_index_impact: the missing-index impact score lives inside the plan
 # XML, not in any column. So we fetch the most recent plans (bounded) and let the
 # Python side parse + aggregate + rank. This query just returns candidate plans.
