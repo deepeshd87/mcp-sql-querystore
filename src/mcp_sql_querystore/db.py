@@ -168,17 +168,78 @@ def validate_db_name(name: str) -> str:
 
 
 # Statements we run are all fixed SELECT text defined in this codebase. This
-# screen is a tripwire in case someone adds dynamic text later.
+# screen is defense-in-depth: the primary read-only guarantee is the SQL login's
+# permissions (see module docstring and SECURITY.md). The screen is a tripwire in
+# case dynamic text is ever introduced, and it is deliberately conservative — it
+# errs toward refusing rather than toward running anything ambiguous.
+#
+# Threat categories blocked (see tests/test_security_boundary.py and SECURITY.md):
+#   - data-modifying DML/DDL: INSERT UPDATE DELETE MERGE DROP ALTER CREATE TRUNCATE
+#   - permission changes: GRANT REVOKE DENY
+#   - server operations: BACKUP RESTORE SHUTDOWN RECONFIGURE
+#   - procedure execution: EXEC/EXECUTE, and sp_/xp_ extended/system procedures
+#   - external data access: OPENROWSET OPENQUERY OPENDATASOURCE OPENXML BULK
+#   - result-set persistence: SELECT ... INTO (creates a table — a write)
+#   - time-based probing: WAITFOR
 _FORBIDDEN = re.compile(
     r"\b(INSERT|UPDATE|DELETE|MERGE|DROP|ALTER|CREATE|TRUNCATE|EXEC|EXECUTE|"
-    r"GRANT|REVOKE|DENY|BACKUP|RESTORE|SHUTDOWN|RECONFIGURE)\b",
+    r"GRANT|REVOKE|DENY|BACKUP|RESTORE|SHUTDOWN|RECONFIGURE|WAITFOR|"
+    r"OPENROWSET|OPENQUERY|OPENDATASOURCE|OPENXML|BULK)\b",
     re.IGNORECASE,
 )
 
+# Extended/system stored procedures (sp_configure, xp_cmdshell, etc.). Matched
+# separately because the names are a prefix, not a standalone keyword.
+_FORBIDDEN_PROCS = re.compile(r"\b(sp_|xp_)\w+", re.IGNORECASE)
+
+# SELECT ... INTO <target> persists a result set as a new table — a write path even
+# though it begins with SELECT. Matched as INTO that is not the INTO of an INSERT
+# (INSERT is already blocked above, so any INTO reaching here is a SELECT INTO).
+_SELECT_INTO = re.compile(r"\bINTO\b", re.IGNORECASE)
+
+# Comments can be used to smuggle a forbidden keyword past a naive keyword scan
+# (e.g. "DR/**/OP"). We strip comments BEFORE scanning so such splitting cannot
+# evade the screen. We do NOT ban comments or the ";" terminator themselves: the
+# tool's own fixed statements legitimately use "-- " line comments, a leading
+# "SET NOCOUNT ON;" and "DECLARE ...;" before the SELECT. Stacked *writes* are
+# irrelevant to catch via ";" because any write keyword after a ";" is caught by the
+# keyword screen regardless, and a stacked second SELECT is harmless under a
+# read-only login (the primary control). So the screen targets dangerous tokens,
+# not statement shape.
+_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+_LINE_COMMENT = re.compile(r"--[^\n]*")
+
 
 def assert_select_only(sql: str) -> None:
-    if _FORBIDDEN.search(sql):
+    """Reject anything that is not read-only SELECT text.
+
+    This is defense-in-depth, not the primary control (that is the login's
+    permissions, see SECURITY.md). Comments are stripped before the keyword scan so
+    a forbidden token cannot be smuggled inside a comment; procedure calls,
+    external-data access and result-set persistence (SELECT ... INTO) are refused.
+    """
+    if not isinstance(sql, str) or not sql.strip():
+        raise ValueError("Refusing to run: empty or non-string statement.")
+
+    # Strip comments first, so a keyword split by a comment cannot slip past.
+    # Block comments are removed with NO replacement, so "DR/**/OP" collapses to
+    # "DROP" and is then caught — replacing with a space would instead split the
+    # token into "DR OP" and defeat the scan. Line comments run to end-of-line, so
+    # they are replaced with a newline (a non-word separator) to avoid gluing the
+    # next line's leading token onto this line's trailing one.
+    stripped = _BLOCK_COMMENT.sub("", sql)
+    stripped = _LINE_COMMENT.sub("\n", stripped)
+
+    if _FORBIDDEN.search(stripped):
         raise ValueError("Refusing to run: statement contains a non-SELECT keyword.")
+    if _FORBIDDEN_PROCS.search(stripped):
+        raise ValueError(
+            "Refusing to run: statement references a system/extended stored procedure."
+        )
+    if _SELECT_INTO.search(stripped):
+        raise ValueError(
+            "Refusing to run: statement uses SELECT ... INTO (creates a table)."
+        )
 
 
 # --- Connection handling ------------------------------------------------------

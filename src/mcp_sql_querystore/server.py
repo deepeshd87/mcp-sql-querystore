@@ -15,7 +15,7 @@ from mcp.server.stdio import stdio_server
 
 from . import queries
 from .db import run_query
-from .plan_parser import summarize_plan
+from .plan_parser import build_create_index_ddl, summarize_plan
 
 app: Server = Server("mcp-sql-querystore")
 
@@ -107,9 +107,11 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="analyze_parameter_sniffing",
             description=(
-                "Detect queries whose runtime varies widely across multiple compiled "
-                "plans — the classic parameter-sniffing signature. Ranks by the ratio "
-                "of slowest to fastest plan mean duration."
+                "Detect parameter-sensitivity in two ways: (1) queries whose runtime "
+                "varies widely across MULTIPLE compiled plans (the classic signature), "
+                "and (2) SINGLE-plan queries whose per-execution duration varies widely "
+                "(a plan compiled for one parameter value, reused for very different "
+                "ones). Each result is tagged with its detection path."
             ),
             inputSchema={
                 "type": "object",
@@ -121,13 +123,26 @@ async def list_tools() -> list[types.Tool]:
                     "min_plan_count": {
                         "type": "integer",
                         "default": 2,
-                        "description": "Minimum distinct plans for a query to be "
-                        "considered (2 = at least two plans).",
+                        "description": "Minimum distinct plans for the multi-plan path "
+                        "(2 = at least two plans).",
+                    },
+                    "cv_threshold": {
+                        "type": "number",
+                        "default": 1.0,
+                        "description": "Single-plan path: minimum coefficient of "
+                        "variation (stdev/mean duration) to flag a single-plan query "
+                        "as parameter-sensitive. 1.0 = stdev as large as the mean.",
+                    },
+                    "min_executions": {
+                        "type": "integer",
+                        "default": 10,
+                        "description": "Single-plan path: ignore queries with fewer "
+                        "total executions than this (filters ad-hoc noise).",
                     },
                     "top_n": {
                         "type": "integer",
                         "default": 10,
-                        "description": "Max rows to return.",
+                        "description": "Max rows to return per detection path.",
                     },
                 },
                 "required": ["database_name"],
@@ -138,7 +153,9 @@ async def list_tools() -> list[types.Tool]:
             description=(
                 "Aggregate missing-index recommendations found in Query Store plans, "
                 "ranked by the optimizer's estimated impact score. Groups duplicate "
-                "recommendations across queries."
+                "recommendations across queries. Each recommendation includes a "
+                "suggested CREATE INDEX script (suggested_ddl) for a human to REVIEW "
+                "and run — the tool is read-only and never executes it."
             ),
             inputSchema={
                 "type": "object",
@@ -349,16 +366,40 @@ def _get_query_execution_plan(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _analyze_parameter_sniffing(args: dict[str, Any]) -> dict[str, Any]:
+    database = args["database_name"]
     min_plan_count = int(args.get("min_plan_count", 2))
+    cv_threshold = float(args.get("cv_threshold", 1.0))
+    min_executions = int(args.get("min_executions", 10))
     top_n = int(args.get("top_n", 10))
+
+    # Path 1 — multi-plan: query has several plans with divergent durations.
     # Bound params in text order: min_plan_count (HAVING), then top_n (TOP).
-    rows = run_query(
+    multi = run_query(
         queries.PARAMETER_SNIFFING_SQL,
         (min_plan_count, top_n),
-        database=args["database_name"],
+        database=database,
         tool="analyze_parameter_sniffing",
     )
-    return {"count": len(rows), "suspected_sniffing": rows}
+    for r in multi:
+        r["detection"] = "multi_plan"
+
+    # Path 2 — single-plan high variance: one plan, wide per-execution spread.
+    # Bound params in text order: top_n (TOP), then min_executions, then cv_threshold.
+    single = run_query(
+        queries.SINGLE_PLAN_VARIANCE_SQL,
+        (top_n, min_executions, cv_threshold),
+        database=database,
+        tool="analyze_parameter_sniffing",
+    )
+    for r in single:
+        r["detection"] = "single_plan_variance"
+
+    return {
+        "count": len(multi) + len(single),
+        "multi_plan_count": len(multi),
+        "single_plan_variance_count": len(single),
+        "suspected_sniffing": multi + single,
+    }
 
 
 def _get_missing_index_impact(args: dict[str, Any]) -> dict[str, Any]:
@@ -410,9 +451,30 @@ def _get_missing_index_impact(args: dict[str, Any]) -> dict[str, Any]:
         key=lambda e: (e["max_impact_pct"], e["occurrences"]),
         reverse=True,
     )[:top_n]
+
+    # Attach a REVIEW-ONLY CREATE INDEX script to each recommendation. This tool is
+    # read-only and never executes DDL; the script is a suggestion for a human/agent
+    # to review, validate on a non-production instance, and run themselves.
+    for rec in ranked:
+        rec["suggested_ddl"] = build_create_index_ddl(
+            {
+                "table": rec.get("table"),
+                "schema": rec.get("schema"),
+                "columns": {
+                    "equality": rec.get("equality_columns", []),
+                    "inequality": rec.get("inequality_columns", []),
+                    "included": rec.get("included_columns", []),
+                },
+            }
+        )
+
     return {
         "plans_scanned": len(rows),
         "distinct_recommendations": len(aggregated),
+        "remediation_note": (
+            "suggested_ddl is a REVIEW-ONLY suggestion. This tool is read-only and "
+            "does not execute it. Validate on a non-production instance before applying."
+        ),
         "recommendations": ranked,
     }
 
