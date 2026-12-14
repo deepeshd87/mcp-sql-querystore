@@ -6,9 +6,11 @@ Read-only MCP server exposing SQL Server Query Store diagnostics to LLM agents.
 
 Six read-only diagnostic tools over Query Store, DMVs, and execution plans. The
 tools have been validated against a live SQL Server instance and are covered by a
-unit + integration test suite. Still validate against a non-prod instance of your
-own before pointing it at production, especially on SQL Server versions other than
-those noted under caveats.
+unit + integration test suite, including an adversarial test suite that exercises
+the read-only boundary against injection, privilege-escalation, and exfiltration
+attempts (see [SECURITY.md](SECURITY.md)). Still validate against a non-prod
+instance of your own before pointing it at production, especially on SQL Server
+versions other than those noted under caveats.
 
 ## Quickstart
 
@@ -96,12 +98,17 @@ failure rather than raising.
 - **get_query_execution_plan** — returns compiled plans for a `query_id` with a
   compact JSON summary (missing indexes, warnings incl. implicit conversions,
   key lookups) and optional raw XML.
-- **analyze_parameter_sniffing** — finds queries with multiple compiled plans and
-  ranks them by the ratio of slowest to fastest plan mean duration — the classic
-  parameter-sniffing signature.
+- **analyze_parameter_sniffing** — detects parameter sensitivity two ways:
+  (1) *multi-plan* — queries with several compiled plans ranked by the ratio of
+  slowest to fastest plan mean duration (the classic signature); and (2)
+  *single-plan variance* — a single-plan query whose per-execution duration varies
+  widely (high coefficient of variation), the case multi-plan detection cannot see.
+  Each result is tagged with its `detection` path.
 - **get_missing_index_impact** — scans recent plans containing missing-index
   recommendations, parses the impact score from the plan XML, and aggregates
-  duplicate recommendations across queries, ranked by impact then recurrence.
+  duplicate recommendations across queries, ranked by impact then recurrence. Each
+  recommendation includes a **review-only** `suggested_ddl` (`CREATE NONCLUSTERED
+  INDEX …`) for a human to validate and run — the tool never executes it.
 - **get_wait_stats** — aggregates query wait time by wait category over a window,
   showing *why* queries are slow (CPU, blocking/locks, IO, memory) rather than
   which. De-duplicates flushed vs in-memory rows per Microsoft guidance.
