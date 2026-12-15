@@ -4,6 +4,12 @@ mcp-name: io.github.deepeshd87/mcp-sql-querystore
 
 Read-only MCP server exposing SQL Server Query Store diagnostics to LLM agents.
 
+## Try it online
+
+[![Glama MCP Server](https://img.shields.io/badge/Glama-MCP%20Server-blue)](https://glama.ai/mcp/servers/deepeshd87/mcp-sql-querystore)
+
+Browse this server's tools and quality score, or test it online with the [MCP Inspector](https://glama.ai/mcp/inspector), on its [Glama listing](https://glama.ai/mcp/servers/deepeshd87/mcp-sql-querystore).
+
 Six read-only diagnostic tools over Query Store, DMVs, and execution plans. The
 tools have been validated against a live SQL Server instance and are covered by a
 unit + integration test suite, including an adversarial test suite that exercises
