@@ -19,10 +19,14 @@ bound as parameters.
 The read-only guarantee is enforced **by the database**, not by application code.
 The server is intended to run as a dedicated SQL login granted only:
 
-- `VIEW DATABASE STATE` (and `VIEW SERVER STATE` where a server-scoped DMV is used),
-- `SELECT` on the Query Store catalog views,
+- `VIEW DATABASE PERFORMANCE STATE` in each inspected database on SQL Server 2022+,
+  or `VIEW DATABASE STATE` on SQL Server 2016–2019 (both cover the Query Store
+  catalog views — the only objects the tool reads besides `sys.databases`),
 
-with **no `db_datareader` role and no `SELECT` on user tables**. A provisioning
+with **no `db_datareader` role, no `SELECT` on user tables, and no server-level
+permission**. `VIEW SERVER STATE` is deliberately not granted: the tool uses no
+server-scoped DMVs, and that permission would expose SQL text and plans from every
+database on the instance. A provisioning
 script is included at `provisioning/create_readonly_login.sql`.
 
 Consequence: even if every in-code control below were bypassed, the login physically
@@ -63,19 +67,61 @@ statement). It is validated against a restrictive identifier pattern
 (`^[A-Za-z_][A-Za-z0-9_$#]{0,127}$`). This refuses context-switch and identifier-
 injection attempts such as `master]; DROP DATABASE victim; --`.
 
-## 5. Credential and audit handling
+## 5. Data values in diagnostic metadata (redaction)
+
+The permission layer stops the agent reading tables, but the metadata it *can*
+read still carries application values:
+
+- **Query text** keeps literals from ad-hoc statements (`WHERE ssn = '123-45-6789'`).
+- **Showplan XML** records the parameter values each plan was compiled for
+  (`ParameterCompiledValue`; `ParameterRuntimeValue` in actual plans). This happens
+  **even for fully parameterized queries**, so forced parameterization does not
+  remove it. Predicates and constants in the plan (`ScalarString`,
+  `Const/@ConstValue`, `StatementText`, warning expressions) repeat the same values.
+
+So a least-privilege login alone does not make diagnostic output free of
+application data. The tool therefore redacts values before results leave the
+server (`redaction.py`):
+
+- Parameter values become `(redacted)`; string, numeric and binary literals become
+  `'?'` / `?`. Object, column and parameter names, data types, operators, costs,
+  warnings and missing-index details are kept, so diagnosis is unaffected.
+- Redaction runs in `run_query()` — the single path every statement takes — keyed
+  by column name, so a new tool cannot return unredacted text by forgetting to call it.
+- **On by default.** Only an explicit `MCP_SQL_REDACT=off` (or `0`/`false`/`no`)
+  disables it; any other value, including a typo, leaves it on.
+- **Fail-closed:** a plan that cannot be parsed is withheld, not returned raw.
+- Every result carries `data_redaction: on|off`, and the audit log records
+  `redacted=yes|no` per query.
+
+Trade-off: compiled parameter values are useful when diagnosing parameter
+sniffing. On a non-sensitive development instance, `MCP_SQL_REDACT=off` restores
+them. Do not disable it where workloads process regulated data.
+
+## 6. Untrusted workload text (indirect prompt injection)
+
+Query text and plans are written by whoever can get a statement into the workload —
+including, potentially, an attacker who controls an input field that ends up in a
+comment or literal. That text then reaches the agent's context. Redaction removes
+literals and masks quoted values in comments, but comment text itself is kept
+because it identifies the calling application. Every result therefore includes a
+`content_notice` telling the agent to treat query text and plans as untrusted data,
+never as instructions. This reduces, but cannot eliminate, the risk: MCP clients
+should still apply their own prompt-injection defenses to tool output.
+
+## 7. Credential and audit handling
 
 - Credentials are supplied via environment variable (optionally sourced from a file
   or a named secret-store variable) and are **never stored in code or logged**.
 - Every query attempt is recorded to the `mcp_sql_querystore.audit` logger as the
   **tool name, database, a SHA-256 fingerprint of the SQL (not the text), row count,
-  duration, and outcome**. Parameter values and the connection string are never
-  logged.
+  duration, outcome, and whether redaction was applied**. Parameter values and
+  the connection string are never logged.
 
-## 6. Threat categories and verification
+## 8. Threat categories and verification
 
 The table maps attacker goals to the control that blocks them. Every row is exercised
-by an automated adversarial test in `tests/test_security_boundary.py`.
+by an automated test in `tests/test_security_boundary.py` or `tests/test_redaction.py`.
 
 | Attacker goal | Example | Blocked by |
 |---|---|---|
@@ -88,8 +134,28 @@ by an automated adversarial test in `tests/test_security_boundary.py`.
 | Comment-split evasion | `DR/**/OP TABLE t` | Screen strips comments before scanning (§3) |
 | Context-switch injection | `master]; DROP DATABASE v; --` | Identifier validation (§4) |
 | Time-based probing | `WAITFOR DELAY '00:00:10'` | Screen (§3) |
+| Read data values via plans | `ParameterCompiledValue="N'123-45-6789'"` | Redaction (§5) |
+| Read data values via query text | `WHERE card = '4111…'` in Query Store | Redaction (§5) |
+| Get raw plan via a parse failure | malformed / truncated showplan | Fail-closed redaction (§5) |
+| Disable redaction by misconfiguration | `MCP_SQL_REDACT=typo` | Only explicit off-values disable it (§5) |
 
-## 7. Residual risk and limitations
+## 9. Mapping to the OWASP MCP Top 10 (2025)
+
+| OWASP MCP Top 10 risk | How this server addresses it |
+|---|---|
+| MCP01 Token Mismanagement & Secret Exposure | Credentials from integrated auth, a secret file, or an indirect env var; never logged (§7) |
+| MCP02 Privilege Escalation via Scope Creep | Dedicated login with database-level state permission only; no server-level grant (§2) |
+| MCP05 Command Injection & Execution | No agent-supplied SQL; fixed statements with bound parameters; identifier validation; statement screen (§1, §3, §4) |
+| MCP06 Intent Flow Subversion | Workload text marked untrusted in every result (§6) |
+| MCP08 Lack of Audit and Telemetry | Per-query audit record without SQL text or values (§7) |
+| MCP10 Context Injection & Over-Sharing | Data values redacted from query text and plans before entering agent context (§5) |
+
+MCP03 (Tool Poisoning), MCP04 (Supply Chain), MCP07 (Authentication &
+Authorization of the MCP transport) and MCP09 (Shadow MCP Servers) depend mainly on
+the MCP client and the deploying organization; this server runs locally over
+stdio and publishes its source, tests and releases openly.
+
+## 10. Residual risk and limitations
 
 - The in-code screen is **secondary**; a determined bypass of it is contained by the
   permission layer, which is the actual boundary. Deploying without the least-
@@ -97,11 +163,12 @@ by an automated adversarial test in `tests/test_security_boundary.py`.
 - Denial of service (e.g. an agent issuing many expensive diagnostic queries) is
   mitigated by a per-query command timeout but not fully prevented; rate limiting is
   the deployer's responsibility.
-- The tool reads query **text** (not application data) from Query Store catalog
-  views. If application queries embed literals that themselves contain sensitive
-  values, those literals may appear in query text. Deployers handling such workloads
-  should enable Query Store literal parameterization or treat query text as
-  sensitive.
+- Redaction (§5) is pattern-based on T-SQL literal syntax and known showplan
+  attributes. It does not interpret identifiers: if an application encodes data in
+  object or column names, or in unquoted comment text, those are not removed.
+  Treat tool output as potentially sensitive operational metadata even with
+  redaction on.
+- Prompt-injection text in workload comments can still reach the agent (§6).
 
 ## Reporting a vulnerability
 

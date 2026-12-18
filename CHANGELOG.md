@@ -3,6 +3,37 @@
 All notable changes to this project are documented here. This project adheres to
 semantic versioning.
 
+## [0.3.0] - Unreleased
+
+### Security
+- **Data-value redaction, on by default.** Query text and showplan XML can carry
+  application values even under a least-privilege login: literals in ad-hoc
+  statements, and the compiled parameter values Query Store keeps in plans for
+  *parameterized* queries (`ParameterCompiledValue` / `ParameterRuntimeValue`, plus
+  `ScalarString`, `Const`, `StatementText` and warning expressions). These are now
+  replaced with placeholders in `run_query()`, the single path every tool uses.
+  Names, types, operators, costs, warnings and missing-index details are kept.
+  Fail-closed on unparseable plans; only an explicit `MCP_SQL_REDACT=off` disables
+  it. Results report `data_redaction`; the audit log records `redacted=yes|no`.
+  New module `redaction.py`, new tests `tests/test_redaction.py` (30 tests).
+- **Narrower provisioning.** `create_readonly_login.sql` no longer grants
+  `VIEW SERVER STATE` (the tool uses no server-scoped DMVs, and that grant exposes
+  SQL text and plans from every database). It grants
+  `VIEW DATABASE PERFORMANCE STATE` on SQL Server 2022+ and `VIEW DATABASE STATE`
+  on 2016–2019, chosen automatically. A guard stops the per-database block from
+  running in a system database. Verified live on SQL Server 2022+ (integration
+  suite passes as a login holding only `CONNECT SQL`, `CONNECT` and
+  `VIEW DATABASE PERFORMANCE STATE`). The pre-2022 branch was not re-tested live;
+  apart from dropping `VIEW SERVER STATE`, it is the grant v0.2.0 already used.
+- **Untrusted-content notice.** Every result includes a `content_notice` telling
+  the agent that query text and plans are workload data, not instructions.
+- **SECURITY.md** gains sections on data values in metadata (§5), indirect prompt
+  injection (§6), and a mapping to the OWASP MCP Top 10 (§9).
+
+### Changed (behavior)
+- Tool output now redacts literals and parameter values by default. Set
+  `MCP_SQL_REDACT=off` to restore the previous output on non-sensitive instances.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added

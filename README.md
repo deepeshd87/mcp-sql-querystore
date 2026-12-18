@@ -50,9 +50,15 @@ excludes `*.pwd`, `.env`, and `claude_desktop_config.json`.
 The read-only guarantee comes from **the SQL login's permissions**, not from any
 code in this repo:
 
-- Provision a dedicated login with `VIEW DATABASE STATE` (and `VIEW SERVER STATE`
-  only if you use server-scoped DMVs) and **nothing else** — no `db_datareader`,
-  no `SELECT` on user tables. See `provisioning/create_readonly_login.sql`.
+- Provision a dedicated login with `VIEW DATABASE PERFORMANCE STATE` (SQL Server
+  2022+) or `VIEW DATABASE STATE` (2016–2019) in each inspected database and
+  **nothing else** — no `db_datareader`, no `SELECT` on user tables, no
+  `VIEW SERVER STATE`. See `provisioning/create_readonly_login.sql`.
+- **Data values are redacted by default.** Query text and execution plans can
+  carry application values even under a least-privilege login — including the
+  compiled parameter values stored in plans for *parameterized* queries. Literals
+  and parameter values are replaced with placeholders before results leave the
+  server; names, operators, costs and warnings are kept. See **Data redaction** below.
 - The keyword screen in `db.py` and the fixed SELECT-only query text are
   **defense-in-depth**, not the primary control.
 - `ApplicationIntent=ReadOnly` in the connection string only routes to a readable
@@ -103,7 +109,7 @@ failure rather than raising.
   `regression_threshold`. A real baseline-vs-recent comparison, not a top-CPU list.
 - **get_query_execution_plan** — returns compiled plans for a `query_id` with a
   compact JSON summary (missing indexes, warnings incl. implicit conversions,
-  key lookups) and optional raw XML.
+  key lookups) and optional plan XML (values redacted by default).
 - **analyze_parameter_sniffing** — detects parameter sensitivity two ways:
   (1) *multi-plan* — queries with several compiled plans ranked by the ratio of
   slowest to fastest plan mean duration (the classic signature); and (2)
@@ -192,11 +198,28 @@ plaintext config:
 Timeouts: `MCP_SQL_CONNECT_TIMEOUT` (default 10s) and `MCP_SQL_QUERY_TIMEOUT`
 (default 30s, 0 disables).
 
+## Data redaction
+
+On by default. Before any result leaves the server, query text and plan XML are
+passed through `redaction.py`:
+
+| Before | After |
+|---|---|
+| `WHERE card_number = '4111111111111111' AND amount > 1500.75` | `WHERE card_number = '?' AND amount > ?` |
+| `ParameterCompiledValue="N'123-45-6789'"` | `ParameterCompiledValue="(redacted)"` |
+| `ScalarString="[ssn]=N'123-45-6789'"` | `ScalarString="[ssn]=N'?'"` |
+
+Set `MCP_SQL_REDACT=off` only on a non-sensitive development instance, e.g. when
+you need compiled parameter values to diagnose parameter sniffing. Any other value
+keeps redaction on. A plan that cannot be parsed is withheld rather than returned
+raw. Each result reports `data_redaction: on|off`. Details and limitations:
+[SECURITY.md §5](SECURITY.md).
+
 ## Audit logging
 
 Every query attempt is logged via the `mcp_sql_querystore.audit` logger: tool,
-database, a 12-char hash of the SQL (not the text), row count, elapsed ms, and
-outcome. Connection strings, SQL text, and parameter values are never logged.
+database, a 12-char hash of the SQL (not the text), row count, elapsed ms,
+outcome, and whether redaction was applied. Connection strings, SQL text, and parameter values are never logged.
 Configure a handler for that logger to route the audit trail to a file or SIEM.
 
 ## Testing
