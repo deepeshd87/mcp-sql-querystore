@@ -2,8 +2,7 @@
 
 The read-only guarantee comes from the SQL login's permissions, NOT from this
 code. Provision a dedicated login with only:
-    GRANT VIEW DATABASE STATE   -- (or VIEW SERVER STATE for server-wide DMVs)
-    GRANT SELECT ON the sys.query_store_* catalog views
+    GRANT VIEW DATABASE PERFORMANCE STATE (SQL Server 2022+) or VIEW DATABASE STATE (older)
 and NO db_datareader / no SELECT on user tables. See README.
 
 This module adds parameterization and a keyword screen as defense-in-depth only.
