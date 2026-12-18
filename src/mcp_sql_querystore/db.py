@@ -12,6 +12,10 @@ Secret handling: the connection string can be supplied whole, or assembled from
 parts with the password sourced indirectly (env var or file), so the password
 need not sit in a plaintext MCP config. See _connection_string() for the order.
 
+Data-value redaction: query text and plan XML columns are passed through
+redaction.redact_rows() before being returned (on by default; MCP_SQL_REDACT=off
+disables it). See redaction.py and SECURITY.md.
+
 Audit logging: every query attempt is recorded via the "mcp_sql_querystore.audit"
 logger — tool, database, a hash of the SQL (not the text), row count, duration,
 and outcome. Credentials and parameter values are never logged.
@@ -31,6 +35,8 @@ from typing import Any, Iterator
 # keeps the pure validators (validate_db_name, assert_select_only) importable in
 # environments without the ODBC driver — e.g. CI running the test suite — while
 # still requiring pyodbc the moment an actual connection is attempted.
+
+from .redaction import redact_rows, redaction_enabled
 
 audit_log = logging.getLogger("mcp_sql_querystore.audit")
 
@@ -305,8 +311,14 @@ def run_query(
         )
         raise
     elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+    redacted = redaction_enabled()
+    if redacted:
+        # Single choke point: every tool's query text / plan XML passes through
+        # here, so no tool can return unredacted values by forgetting to call it.
+        redact_rows(rows)
     audit_log.info(
-        "query_ok tool=%s db=%s sql=%s rows=%s elapsed_ms=%s",
+        "query_ok tool=%s db=%s sql=%s rows=%s elapsed_ms=%s redacted=%s",
         tool or "-", database or "-", fingerprint, len(rows), elapsed_ms,
+        "yes" if redacted else "no",
     )
     return rows
